@@ -173,8 +173,8 @@
 
 <script>
 // ---- WEBHOOK ----
-// The tunnel URL is written at build time by start-quiz-infra.sh
-const WEBHOOK_URL = 'https://pets-coffee-drove-naturals.trycloudflare.com';
+// Stable public capture route; background health checks never rewrite this file.
+const WEBHOOK_URL = 'https://leahs-macbook-pro.taild256a4.ts.net/quiz';
 
 const Q = [
   // AI Literacy (literacy)
@@ -356,21 +356,41 @@ function show() {
     </div>
     <div class="email-capture fade-in" id="emailSec">
       <h3>📥 Get Your Full Report</h3>
-      <p>Enter your email to receive your complete breakdown plus weekly AI tips.</p>
+      <p>Enter your email to receive your complete breakdown.</p>
       <div class="email-input-group">
-        <input type="email" id="emailInp" placeholder="your@email.com" onkeydown="if(event.key==='Enter')save()">
+        <input type="email" id="emailInp" required aria-label="Email address" placeholder="your@email.com" onkeydown="if(event.key==='Enter')save()">
         <button class="btn btn-primary" onclick="save()" id="emailBtn">Send My Report →</button>
       </div>
-      <div id="emailOk" class="hidden success-msg"><h3>✅ Check Your Inbox!</h3><p>Your AI Confidence Score breakdown is on its way.</p></div>
+      <p id="emailStatus" role="status" aria-live="polite" style="margin-top:10px;"></p>
     </div>
   `;
 }
 
-function save() {
-  const e = g('emailInp').value.trim();
-  if (!e || !e.includes('@')) { g('emailInp').style.borderColor = '#FF3B30'; return; }
-  g('emailInp').style.borderColor = '#E8E8ED';
-  g('emailBtn').disabled = true; g('emailBtn').textContent = 'Sending...';
+let saving = false;
+// Reuse IDs for the same submission, including a manual retry after an uncertain response.
+const submissionIds = new Map();
+
+async function save() {
+  const input = g('emailInp');
+  if (saving || !input) return;
+  const e = input.value.trim();
+  input.value = e;
+  const button = g('emailBtn');
+  const status = g('emailStatus');
+  if (!input.checkValidity()) {
+    input.style.borderColor = '#FF3B30';
+    status.style.color = '#FF3B30';
+    status.textContent = 'Please enter a valid email address.';
+    input.reportValidity();
+    return;
+  }
+  input.style.borderColor = '#E8E8ED';
+  saving = true;
+  input.disabled = true;
+  button.disabled = true;
+  button.textContent = 'Saving...';
+  status.style.color = 'var(--gray)';
+  status.textContent = 'Saving your result and queuing your report...';
 
   const pct = parseInt(document.querySelector('.score-number')?.textContent || '0');
   const tier = document.querySelector('.tier-label')?.textContent || '';
@@ -383,7 +403,10 @@ function save() {
   
   const answersData = Q.map((q, i) => ({ question: q.q, dimension: q.dim, answer: q.o[A[i]].t, score: q.o[A[i]].v }));
   
+  const submissionKey = JSON.stringify([e, answersData]);
+  if (!submissionIds.has(submissionKey)) submissionIds.set(submissionKey, crypto.randomUUID());
   const payload = { email: e, score: pct, tier,
+    submission_id: submissionIds.get(submissionKey),
     dimensions: { literacy: Q.filter(q=>q.dim==='literacy').reduce((s,q,i)=>s+q.o[A[Q.indexOf(q)]].v,0)/12*100,
                  tool_comp: Q.filter(q=>q.dim==='tool_comp').reduce((s,q,i)=>s+q.o[A[Q.indexOf(q)]].v,0)/12*100,
                  workflow: Q.filter(q=>q.dim==='workflow').reduce((s,q,i)=>s+q.o[A[Q.indexOf(q)]].v,0)/12*100,
@@ -392,22 +415,41 @@ function save() {
     answers: answersData
   };
 
-  // Capture must never fail silently (C39): retry once, then tell the visitor.
-  fetch(WEBHOOK_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })
-    .then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); })
-    .catch(async (err) => {
-      console.error('[capture] lead POST failed', err);
+  // Capture must never fail silently (C39): retry once, then allow a manual retry.
+  try {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 15000);
       try {
-        const r2 = await fetch(WEBHOOK_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
-        if (!r2.ok) throw new Error('HTTP ' + r2.status);
-      } catch (err2) {
-        console.error('[capture] retry failed', err2);
-        const box = g('emailSec');
-        if (box) box.insertAdjacentHTML('beforeend', '<p style="color:#FF3B30;font-size:13px;margin-top:10px">We could not save your result just now. Please screenshot this page so we can still send your breakdown.</p>');
+        const response = await fetch(WEBHOOK_URL, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload), signal: controller.signal
+        });
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        const acknowledgment = await response.json();
+        if (acknowledgment.status !== 'ok' || acknowledgment.queued !== true) {
+          throw new Error('The server did not confirm durable report queueing');
+        }
+        break;
+      } catch (error) {
+        if (attempt === 1) throw error;
+        status.textContent = 'Connection interrupted. Retrying once...';
+      } finally {
+        clearTimeout(timeout);
       }
-    });
-
-  g('emailSec').innerHTML = `<div class="success-msg"><h3>✅ Check Your Inbox!</h3><p>Your AI Confidence Score breakdown is on its way to <strong>${e}</strong>.</p></div>`;
+    }
+    // Acknowledgment means durable capture/queueing, not email delivery.
+    g('emailSec').innerHTML = '<div class="success-msg" role="status"><h3>✅ Result Saved</h3><p>Your complete breakdown is queued for <strong id="savedEmail"></strong>. Please allow up to 5 minutes for your report.</p></div>';
+    g('savedEmail').textContent = e;
+  } catch (error) {
+    status.style.color = '#FF3B30';
+    status.textContent = 'We could not confirm your result was saved. Your answers are still here. Please check your connection and try again.';
+    button.textContent = 'Try Again →';
+  } finally {
+    saving = false;
+    input.disabled = false;
+    button.disabled = false;
+  }
 }
 </script>
 </body>
